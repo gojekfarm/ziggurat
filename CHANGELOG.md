@@ -16,6 +16,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 # Added
 
+- **Opt-in panic handling.** Default is unchanged: a panic in a handler crashes the process.
+  - `Ziggurat.PanicHandler` (`func(r any, ev *Event)`) covers the whole handler for every consumer (Kafka, RabbitMQ).
+    Returning normally skips the event (offset stored / acked); calling `panic(r)` again re-raises.
+  - `ziggurat.Recover(ph)` is a `Middleware`, so one route or one chain can be covered alone.
+  - Built-ins: `LogAndSkipPanics(logger)` (all panics) and `RecoverIf(match, next)` (only panics you choose,
+    re-panic on the rest).
+  - Not covered: start up panics and Go fatal runtime errors.
 - **Kafka metrics** (all `ziggurat_go_kafka_*`, registered by `prometheus.Register()`):
   - `rebalance_total{group,protocol,event}` and `rebalance_pause_seconds{group,protocol}`: how long a partition
     was unowned between being revoked and re-assigned on the same member.
