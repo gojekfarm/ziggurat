@@ -69,3 +69,49 @@ func TestRunPanicHandlerField(t *testing.T) {
 		assert.True(t, called)
 	})
 }
+
+// ptrHandler is comparable, so the tests below can tell whether Run handed the consumer the
+// exact handler it was given or a wrapper around it.
+type ptrHandler struct{}
+
+func (*ptrHandler) Handle(context.Context, *Event) {}
+
+type captureConsumer struct{ got Handler }
+
+func (c *captureConsumer) Consume(_ context.Context, h Handler) error {
+	c.got = h
+	return nil
+}
+
+func TestRunNilPanicHandlerDoesNotWrap(t *testing.T) {
+	h := &ptrHandler{}
+	c := &captureConsumer{}
+	z := Ziggurat{}
+	assert.ErrorIs(t, z.Run(context.Background(), h, c), ErrCleanShutdown)
+	assert.Same(t, h, c.got, "nil PanicHandler must leave the handler untouched")
+
+	// and with a handler set, the consumer gets a wrapper instead
+	c2 := &captureConsumer{}
+	z2 := Ziggurat{PanicHandler: func(any, *Event) {}}
+	assert.ErrorIs(t, z2.Run(context.Background(), h, c2), ErrCleanShutdown)
+	_, unwrapped := c2.got.(*ptrHandler)
+	assert.False(t, unwrapped, "a PanicHandler must wrap the handler")
+}
+
+func TestRecoverPanicNil(t *testing.T) {
+	// since Go 1.21 panic(nil) becomes a *runtime.PanicNilError, so it is still recovered and
+	// passed on, not swallowed
+	var got any
+	h := Recover(func(r any, _ *Event) { got = r })(boom(nil))
+	assert.NotPanics(t, func() { h.Handle(context.Background(), &Event{}) })
+	assert.NotNil(t, got)
+}
+
+func TestPanicHandlerThatPanicsPropagates(t *testing.T) {
+	h := Recover(func(r any, _ *Event) { panic("from handler") })(boom("x"))
+	assert.PanicsWithValue(t, "from handler", func() { h.Handle(context.Background(), &Event{}) })
+}
+
+func TestRecoverIfRequiresNext(t *testing.T) {
+	assert.Panics(t, func() { RecoverIf(func(any) bool { return true }, nil) })
+}

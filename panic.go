@@ -57,18 +57,21 @@ func LogAndSkipPanics(l StructuredLogger) PanicHandler {
 // RecoverIf returns a PanicHandler that passes only the panics for which match returns
 // true to next, and re-panics for the rest. Use it to absorb known, per-message
 // failures and still crash on anything else, so a restart can clear systemic faults.
+// next must not be nil: a matching panic is always handled by it, never dropped silently.
 //
 //	ziggurat.RecoverIf(func(r any) bool {
 //	    _, ok := r.(*json.SyntaxError)
 //	    return ok
 //	}, ziggurat.LogAndSkipPanics(logger))
 func RecoverIf(match func(r any) bool, next PanicHandler) PanicHandler {
+	if next == nil {
+		// a nil next would absorb matching panics with no log at all
+		panic("ziggurat: RecoverIf needs a non-nil next PanicHandler, e.g. LogAndSkipPanics(logger)")
+	}
 	return func(r any, ev *Event) {
 		if match == nil || !match(r) {
 			panic(r)
 		}
-		if next != nil {
-			next(r, ev)
-		}
+		next(r, ev)
 	}
 }
