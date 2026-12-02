@@ -130,6 +130,25 @@ pod restarts, or see [Panic handling](#panic-handling)), `ziggurat_go_kafka_cons
 `ziggurat_go_kafka_revoke_commit_errors_total`, `ziggurat_go_kafka_errors_total`, `ziggurat_go_retry_dlq_published_total`
 and `ziggurat_go_retry_publish_errors_total`. Trace exemplars need an OpenMetrics scrape and Prometheus exemplar storage.
 
+### Scrape each pod through one path only
+
+The monitoring server only serves `/metrics`. Who scrapes it is decided by your deployment, not by Ziggurat. If a pod is
+reachable by two collectors, every series is stored twice, once per collector, under different `job` values. Typical
+setups that cause this on Kubernetes:
+
+- the pod has `prometheus.io/scrape: "true"` annotations (picked up by cluster-level autodiscovery) **and**
+- a sidecar agent (for example Grafana Alloy) is configured to scrape `localhost:<port>` itself.
+
+The effect is silent. Every `sum(...)` and `rate(...)` without a `job` filter counts each event twice, and a `job`
+dropdown shows two values for one application. Pick one path:
+
+- keep the sidecar and remove the `prometheus.io/*` annotations, or
+- keep the annotations and turn the sidecar's metrics scrape off.
+
+To check, query `count by (job) (ziggurat_go_app_info)`. You should see one `job` per application. If you see two, you are
+scraping twice. Dashboards should also filter on a label that your collector sets for the application (not on `job`),
+so that series from another path do not leak in.
+
 ## Panic handling
 
 By default a panic in a handler is **not** recovered: it crashes the process, as in any Go program, and
