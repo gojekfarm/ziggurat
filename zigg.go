@@ -27,10 +27,15 @@ type Ziggurat struct {
 	Logger          StructuredLogger
 	ShutdownTimeout time.Duration
 	ErrorHandler    func(err error)
+	// PanicHandler decides what happens when the Handler panics while processing
+	// an event. nil (default) recovers nothing: the process crashes. See Recover for
+	// finer control, such as recovering in only one route.
+	PanicHandler PanicHandler
 }
 
 func (z *Ziggurat) Run(ctx context.Context, handler Handler, consumers ...MessageConsumer) error {
 	z.mustInit(consumers, handler)
+	handler = Recover(z.PanicHandler)(handler)
 
 	var wg sync.WaitGroup
 	wg.Add(len(consumers))

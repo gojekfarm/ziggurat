@@ -12,6 +12,7 @@ Consumer Orchestration made easy. Consume events from Kafka without hassles. Zig
     * [Running integration tests](#running-integration-tests)
     * [Coverage Report in HTML](#coverage-report-in-html)
     * [Contribution guidelines](#contribution-guidelines)
+  * [Panic handling](#panic-handling)
   * [Features](#features)
   * [How to consume messages from Kafka](#how-to-consume-messages-from-kafka)
   * [Configuring the `Ziggurat` struct](#configuring-the-ziggurat-struct)
@@ -124,10 +125,85 @@ handler := ziggurat.Use(router,
 )
 ```
 
-Metrics worth alerting on: `ziggurat_go_handler_events_total{outcome="panic"}` (a panic ends the process, so also watch
-pod restarts), `ziggurat_go_kafka_consumer_lag`, `ziggurat_go_kafka_rebalance_pause_seconds`,
+Metrics worth alerting on: `ziggurat_go_handler_events_total{outcome="panic"}` (by default a panic ends the process, so also watch
+pod restarts, or see [Panic handling](#panic-handling)), `ziggurat_go_kafka_consumer_lag`, `ziggurat_go_kafka_rebalance_pause_seconds`,
 `ziggurat_go_kafka_revoke_commit_errors_total`, `ziggurat_go_kafka_errors_total`, `ziggurat_go_retry_dlq_published_total`
 and `ziggurat_go_retry_publish_errors_total`. Trace exemplars need an OpenMetrics scrape and Prometheus exemplar storage.
+
+### Scrape each pod through one path only
+
+The monitoring server only serves `/metrics`. Who scrapes it is decided by your deployment, not by Ziggurat. If a pod is
+reachable by two collectors, every series is stored twice, once per collector, under different `job` values. Typical
+setups that cause this on Kubernetes:
+
+- the pod has `prometheus.io/scrape: "true"` annotations (picked up by cluster-level autodiscovery) **and**
+- a sidecar agent (for example Grafana Alloy) is configured to scrape `localhost:<port>` itself.
+
+The effect is silent. Every `sum(...)` and `rate(...)` without a `job` filter counts each event twice, and a `job`
+dropdown shows two values for one application. Pick one path:
+
+- keep the sidecar and remove the `prometheus.io/*` annotations, or
+- keep the annotations and turn the sidecar's metrics scrape off.
+
+To check, query `count by (job) (ziggurat_go_app_info)`. You should see one `job` per application. If you see two, you are
+scraping twice. Dashboards should also filter on a label that your collector sets for the application (not on `job`),
+so that series from another path do not leak in.
+
+## Panic handling
+
+By default a panic in a handler is **not** recovered: it crashes the process, as in any Go program, and
+the message is redelivered after the restart. Recovery is opt-in. Set `Ziggurat.PanicHandler` to choose what
+happens, and leave it `nil` to keep the default.
+
+```go
+z := ziggurat.Ziggurat{
+	Logger: log,
+	// nil (default): no recovery, a panic crashes the process
+	PanicHandler: ziggurat.LogAndSkipPanics(log), // log the panic with a stack trace and skip the message
+}
+z.Run(ctx, handler, consumers...)
+```
+
+| `PanicHandler` | Behaviour |
+|---|---|
+| `nil` (default) | Nothing is added. A handler panic crashes the process, exactly as before. |
+| `ziggurat.LogAndSkipPanics(log)` | Every panic is logged at error level with its stack trace and the message is skipped. |
+| `ziggurat.RecoverIf(match, next)` | Only panics for which `match` returns true go to `next`. Any other panic is re-raised and crashes the process. `next` must not be nil (it panics at construction), so a matching panic is never dropped silently. |
+| your own `func(r any, ev *ziggurat.Event)` | Return to skip the message. Call `panic(r)` to crash. |
+
+When a `PanicHandler` returns, the message counts as done: the Kafka offset is stored, or the RabbitMQ delivery is
+acked. It is **skipped, not retried and not dead-lettered**, so alert on the log line
+(`panic recovered, skipping event`).
+
+Skip only the failures you know are tied to one message, and let anything else crash so a restart can clear it:
+
+```go
+z := ziggurat.Ziggurat{
+	PanicHandler: ziggurat.RecoverIf(func(r any) bool {
+		switch r.(type) {
+		case *json.SyntaxError, *json.UnmarshalTypeError: // a malformed payload
+			return true
+		}
+		return false // anything else, e.g. a lost database connection: crash
+	}, ziggurat.LogAndSkipPanics(log)),
+}
+```
+
+To cover only part of the handler chain, such as one route, use the `ziggurat.Recover(ph)` middleware instead:
+
+```go
+router.HandlerFunc("orders-group/orders/.*", ziggurat.Use(ordersHandler, ziggurat.Recover(ziggurat.LogAndSkipPanics(log))).Handle)
+```
+
+Notes:
+
+- `Ziggurat.Run` wraps the whole handler you give it, so every consumer (Kafka, RabbitMQ and RabbitMQ retries) is covered.
+  A panic in a middleware that sits outside `Recover` is not seen by it.
+- Not covered: panics outside the handler (consumer start up, setup), panics in goroutines the handler starts itself,
+  and Go fatal runtime errors (`fatal error: concurrent map writes`, out of memory, stack overflow), which no
+  `recover()` can catch.
+- `PublishHandlerMetrics` records `outcome="panic"` for a recovered panic too, and then re-raises it, so the
+  panic reaches your `PanicHandler`.
 
 ## Features
 
