@@ -13,6 +13,7 @@ Consumer Orchestration made easy. Consume events from Kafka without hassles. Zig
     * [Coverage Report in HTML](#coverage-report-in-html)
     * [Contribution guidelines](#contribution-guidelines)
   * [Panic handling](#panic-handling)
+    * [Returning errors from a handler](#returning-errors-from-a-handler)
   * [Features](#features)
   * [How to consume messages from Kafka](#how-to-consume-messages-from-kafka)
   * [Configuring the `Ziggurat` struct](#configuring-the-ziggurat-struct)
@@ -204,6 +205,56 @@ Notes:
   `recover()` can catch.
 - `PublishHandlerMetrics` records `outcome="panic"` for a recovered panic too, and then re-raises it, so the
   panic reaches your `PanicHandler`.
+
+### Returning errors from a handler
+
+`Handler.Handle` has no return value, so a handler that fails and just returns looks like a success: the Kafka offset
+is stored and the message is lost. To report a failure, write the handler so that it returns an `error`.
+A non-nil error becomes a panic (`*ziggurat.HandlerError`) and follows the rules above. There is **no retry and no
+backoff**. `Handler` itself is unchanged and this is optional: if you do not use it, nothing changes for you.
+
+```go
+router.HandlerFuncE("orders-group/orders/.*", func(ctx context.Context, ev *ziggurat.Event) error {
+	return saveToRedis(ctx, ev) // nil: done. error: panic, see the table below
+})
+
+// without a Router: wrap any function
+h := ziggurat.PanicOnError(func(ctx context.Context, ev *ziggurat.Event) error { return saveToRedis(ctx, ev) })
+```
+
+`HandlerFuncE(p, fn)` is the same as `HandlerFunc(p, ziggurat.PanicOnError(fn).Handle)`. Both kinds of route can live in one
+router. `HandlerFunc` is not deprecated.
+
+| `PanicHandler` | A returned error leads to |
+|---|---|
+| `nil` (default) | The process crashes. The offset is not stored and the message is redelivered after the restart (at-least-once). |
+| `ziggurat.LogAndSkipPanics(log)` | The error is logged and the message is **skipped**, so it is lost. Use `RecoverIf` unless you accept that. |
+| `ziggurat.RecoverIf(match, next)` | Only errors for which `match` returns true are skipped. Any other error crashes the process. |
+| your own `func(r any, ev *ziggurat.Event)` | Your choice. Return to skip, call `panic(r)` to crash. Save the event first if you need it. |
+
+`*HandlerError` carries the original error (`Err`) and the `Event`, and has `Unwrap`, so `errors.Is` and `errors.As` work
+on it. Skip a known per-message error and crash on a dependency error:
+
+```go
+z := ziggurat.Ziggurat{
+	PanicHandler: ziggurat.RecoverIf(func(r any) bool {
+		err, ok := r.(error) // *HandlerError is an error
+		if !ok {
+			return false
+		}
+		var se *json.SyntaxError
+		return errors.As(err, &se) // a malformed payload: skip
+		// a lost Redis connection is not matched: the process crashes and the message is redelivered
+	}, ziggurat.LogAndSkipPanics(log)),
+}
+```
+
+Notes:
+
+- Crash and redeliver needs the process to restart, so run it under a supervisor such as Kubernetes.
+- `PublishHandlerMetrics` counts a returned error as `outcome="panic"`.
+- Only the goroutine that calls `Handle` is covered. Return errors from your function, do not drop them in goroutines you start.
+- `PanicOnError(nil)` panics at construction.
 
 ## Features
 
