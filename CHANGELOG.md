@@ -16,6 +16,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 # Added
 
+- **Error-returning handlers.** `ziggurat.PanicOnError(fn)` and `Router.HandlerFuncE` accept
+  `func(ctx, *Event) error`. A non-nil error panics with `*HandlerError` (no retry). Without a `PanicHandler` the process
+  crashes and the message is redelivered. `Handler` itself is unchanged.
 - **Opt-in panic handling.** Default is unchanged: a panic in a handler crashes the process.
   - `Ziggurat.PanicHandler` (`func(r any, ev *Event)`) covers the whole handler for every consumer (Kafka, RabbitMQ).
     Returning normally skips the event (offset stored / acked); calling `panic(r)` again re-raises.
