@@ -90,7 +90,8 @@ func (w *worker) run(ctx context.Context) {
 				if err := storeOffsets(w.consumer, e.TopicPartition); err != nil {
 					w.logger.Error("error storing offsets locally", err)
 				}
-			case kafka.Stats:
+			// confluent-kafka-go returns statistics events as *kafka.Stats, a value case would never match
+			case *kafka.Stats:
 				if err := lag.update(e.String()); err != nil {
 					w.logger.Error("kafka statistics error", err, map[string]interface{}{"Worker-ID": w.id})
 				}
