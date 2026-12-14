@@ -67,13 +67,13 @@ func (r *Router) HandlerFunc(pattern string, h func(ctx context.Context, event *
 	r.register(pattern, HandlerFunc(h))
 }
 
-// HandlerFuncE registers a handler that returns an error. A non-nil error panics with
-// *HandlerError, see PanicOnError.
-func (r *Router) HandlerFuncE(pattern string, h func(ctx context.Context, event *Event) error) {
+// HandlerFuncErr registers a handler that returns an error, see HandlerFuncErr for what a
+// non-nil error does with and without a PanicHandler and ConsumerConfig.ManualCommit.
+func (r *Router) HandlerFuncErr(pattern string, h func(ctx context.Context, event *Event) error) {
 	if pattern == "" {
 		panic(fmt.Errorf("kafka router:pattern cannot be [%q]", pattern))
 	}
-	r.register(pattern, PanicOnError(h))
+	r.register(pattern, HandlerFuncErr(h))
 }
 
 func (r *Router) register(pattern string, h Handler) {

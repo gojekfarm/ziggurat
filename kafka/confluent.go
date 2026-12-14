@@ -30,6 +30,9 @@ type confluentConsumer interface {
 	CommitOffsets([]kafka.TopicPartition) ([]kafka.TopicPartition, error)
 	IncrementalAssign([]kafka.TopicPartition) error
 	IncrementalUnassign([]kafka.TopicPartition) error
+	SeekPartitions([]kafka.TopicPartition) ([]kafka.TopicPartition, error)
+	Pause([]kafka.TopicPartition) error
+	Resume([]kafka.TopicPartition) error
 	Close() error
 }
 
@@ -63,6 +66,19 @@ func (m *MockConsumer) IncrementalAssign(partitions []kafka.TopicPartition) erro
 }
 
 func (m *MockConsumer) IncrementalUnassign(partitions []kafka.TopicPartition) error {
+	return m.Called(partitions).Error(0)
+}
+
+func (m *MockConsumer) SeekPartitions(partitions []kafka.TopicPartition) ([]kafka.TopicPartition, error) {
+	args := m.Called(partitions)
+	return args.Get(0).([]kafka.TopicPartition), args.Error(1)
+}
+
+func (m *MockConsumer) Pause(partitions []kafka.TopicPartition) error {
+	return m.Called(partitions).Error(0)
+}
+
+func (m *MockConsumer) Resume(partitions []kafka.TopicPartition) error {
 	return m.Called(partitions).Error(0)
 }
 

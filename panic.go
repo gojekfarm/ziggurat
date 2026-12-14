@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"runtime/debug"
+
+	"github.com/gojekfarm/ziggurat/v2/internal/nack"
 )
 
 // PanicHandler is called with the value recovered from a panic raised while a Handler
@@ -33,12 +35,33 @@ func Recover(ph PanicHandler) Middleware {
 		return HandlerFunc(func(ctx context.Context, event *Event) {
 			defer func() {
 				if r := recover(); r != nil {
+					// ManualCommit: an error returned by a HandlerFuncErr handler is held, not
+					// crashed on, unless ph absorbs it. ph re-panicking means "not mine".
+					if he, ok := r.(*HandlerError); ok {
+						if sig := nack.From(ctx); sig != nil {
+							if !absorbs(ph, r, event) {
+								sig.Set(he.Err)
+							}
+							return
+						}
+					}
 					ph(r, event)
 				}
 			}()
-			next.Handle(ctx, event)
+			next.Handle(nack.WithRecover(ctx), event)
 		})
 	}
+}
+
+// absorbs runs ph and reports whether it returned normally, false if it panicked.
+func absorbs(ph PanicHandler, r any, ev *Event) (ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	ph(r, ev)
+	return true
 }
 
 // LogAndSkipPanics returns a PanicHandler that logs the panic value and stack trace at
