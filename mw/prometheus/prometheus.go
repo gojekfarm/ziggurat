@@ -232,6 +232,19 @@ var RevokeCommitErrorsCounter = prometheus.NewCounterVec(
 	[]string{GroupLabel, KindLabel},
 )
 
+// NackCounter - Prometheus counter for messages a handler nacked on a ManualCommit consumer.
+// Each one pauses its partition until the message succeeds, so a rising series for one
+// partition means that partition is stuck.
+var NackCounter = prometheus.NewCounterVec(
+	prometheus.CounterOpts{
+		Namespace: namespace,
+		Subsystem: kafkaSubsystem,
+		Name:      "nacks_total",
+		Help:      "Messages nacked by a handler on a ManualCommit consumer, partitioned by group, topic and partition",
+	},
+	[]string{GroupLabel, TopicLabel, PartitionLabel},
+)
+
 // KafkaErrorsCounter - Prometheus counter for errors returned by librdkafka's poll loop
 var KafkaErrorsCounter = prometheus.NewCounterVec(
 	prometheus.CounterOpts{
@@ -308,6 +321,7 @@ func collectors() []prometheus.Collector {
 		RebalanceCounter,
 		RebalancePauseHistogram,
 		RevokeCommitErrorsCounter,
+		NackCounter,
 		KafkaErrorsCounter,
 		WorkerExitsCounter,
 		WorkersRunningGauge,

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/confluentinc/confluent-kafka-go/v2/kafka"
 	"github.com/gojekfarm/ziggurat/v2"
@@ -48,6 +49,11 @@ func (cg *ConsumerGroup) Consume(ctx context.Context, handler ziggurat.Handler) 
 
 	cm := cg.GroupConfig.toConfigMap()
 
+	nackBackoff := time.Duration(DefaultNackBackoffMS) * time.Millisecond
+	if grpConfig.NackBackoffMS > 0 {
+		nackBackoff = time.Duration(grpConfig.NackBackoffMS) * time.Millisecond
+	}
+
 	for i := 0; i < grpConfig.ConsumerCount; i++ {
 		workerID := fmt.Sprintf("%s_%d", groupID, i)
 
@@ -81,6 +87,9 @@ func (cg *ConsumerGroup) Consume(ctx context.Context, handler ziggurat.Handler) 
 			pollTimeout: pollTimeout,
 			killSig:     make(chan struct{}),
 			id:          workerID,
+
+			manualCommit: grpConfig.ManualCommit,
+			nackBackoff:  nackBackoff,
 		}
 		cg.workers[i] = &w
 		cg.wg.Add(1)

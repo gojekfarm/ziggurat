@@ -40,6 +40,9 @@ const DefaultSASLMechanism = SASLMechanismScramSHA512
 // mode applies to later rebalances.
 const CooperativeStickyAssignment = "cooperative-sticky"
 
+// DefaultNackBackoffMS is the pause of a nacked partition when ConsumerConfig.NackBackoffMS is 0.
+const DefaultNackBackoffMS = 1000
+
 // SASL mechanisms this package has been exercised against. librdkafka (the C library
 // confluent-kafka-go binds to) implements SCRAM natively, so no extra system
 // dependency (e.g. cyrus-sasl, needed for GSSAPI/Kerberos) is required to use these.
@@ -69,6 +72,22 @@ type ConsumerConfig struct {
 	PartitionAssignment   string
 	MaxPollIntervalMS     int
 	AllowAutoCreateTopics bool
+
+	// ManualCommit makes the offset of a message commit only when its handler succeeds.
+	// A handler built with Router.HandlerFuncErr / ziggurat.HandlerFuncErr fails a message by
+	// returning an error (a PanicHandler that absorbs the error skips it instead, see
+	// HandlerFuncErr). The partition is then rewound to that message and paused for NackBackoffMS, and the message is
+	// delivered again. Other partitions are not affected. Default false: the offset is
+	// stored after every handler call, whatever the handler did.
+	//
+	// The partition makes no progress until the message succeeds, so a message that
+	// never succeeds blocks its partition. Pair it with a bounded retry (RabbitMQ
+	// AutoRetry) so a nack is rare. Offsets are still flushed by the auto-commit timer,
+	// not one commit call per message.
+	ManualCommit bool
+	// NackBackoffMS is how long a nacked partition is paused before the message is
+	// delivered again. 0 uses DefaultNackBackoffMS. Used only with ManualCommit.
+	NackBackoffMS int
 
 	// SecurityProtocol, SASLMechanism, SASLUsername, SASLPassword, and SSLCALocation
 	// configure SASL authentication (SCRAM-SHA-256/512) against a Kafka cluster that

@@ -223,15 +223,15 @@ A non-nil error becomes a panic (`*ziggurat.HandlerError`) and follows the rules
 backoff**. `Handler` itself is unchanged and this is optional: if you do not use it, nothing changes for you.
 
 ```go
-router.HandlerFuncE("orders-group/orders/.*", func(ctx context.Context, ev *ziggurat.Event) error {
+router.HandlerFuncErr("orders-group/orders/.*", func(ctx context.Context, ev *ziggurat.Event) error {
 	return saveToRedis(ctx, ev) // nil: done. error: panic, see the table below
 })
 
 // without a Router: wrap any function
-h := ziggurat.PanicOnError(func(ctx context.Context, ev *ziggurat.Event) error { return saveToRedis(ctx, ev) })
+h := ziggurat.HandlerFuncErr(func(ctx context.Context, ev *ziggurat.Event) error { return saveToRedis(ctx, ev) })
 ```
 
-`HandlerFuncE(p, fn)` is the same as `HandlerFunc(p, ziggurat.PanicOnError(fn).Handle)`. Both kinds of route can live in one
+`HandlerFuncErr(p, fn)` is the same as `HandlerFunc(p, ziggurat.HandlerFuncErr(fn).Handle)`. Both kinds of route can live in one
 router. `HandlerFunc` is not deprecated.
 
 | `PanicHandler` | A returned error leads to |
@@ -263,7 +263,149 @@ Notes:
 - Crash and redeliver needs the process to restart, so run it under a supervisor such as Kubernetes.
 - `PublishHandlerMetrics` counts a returned error as `outcome="panic"`.
 - Only the goroutine that calls `Handle` is covered. Return errors from your function, do not drop them in goroutines you start.
-- `PanicOnError(nil)` panics at construction.
+- `HandlerFuncErr(nil)` panics at construction.
+
+### Manual commit: hold a partition instead of crashing
+
+`HandlerFuncErr` (above) crashes on an error unless a `PanicHandler` skips it. Crashing takes every partition of the pod down with it,
+and skipping loses the message. If you want to **keep the message, not commit its offset and carry on with the other partitions**,
+turn on manual commit. There is no new handler function: you keep `HandlerFuncErr` and set one option on the Kafka consumer.
+
+```go
+GroupConfig: kafka.ConsumerConfig{
+	// ...
+	ManualCommit:  true, // default false
+	NackBackoffMS: 2000, // default 1000
+}
+```
+
+With `ManualCommit` a message's offset is stored only when its handler succeeds. When the handler returns an error, the consumer
+rewinds **that partition** to the message, pauses it for `NackBackoffMS`, resumes it and delivers the message again.
+The other partitions, including the ones owned by the same pod, keep running. Nothing crashes.
+
+What a returned error does, by setting:
+
+| `ManualCommit` | `PanicHandler` | Returned error |
+|---|---|---|
+| off (default) | none (default) | Process crashes, message redelivered after the restart |
+| off | set | `PanicHandler` decides: return to skip the message, `panic(r)` to crash |
+| on | none | Partition held, message delivered again after `NackBackoffMS` |
+| on | set | `PanicHandler` decides first: return to **skip** the message, `panic(r)` to **hold** the partition (instead of a crash) |
+
+Only `Router.HandlerFuncErr` / `ziggurat.HandlerFuncErr` handlers can return an error. A route registered with `HandlerFunc` is not touched by any of this.
+A consumer that cannot hold a message (RabbitMQ) always takes the panic path, whatever `ManualCommit` says.
+
+#### The five ways to write a route
+
+**1. Keep using `HandlerFunc`. Nothing changes.** No error return, no `ManualCommit`: the offset is stored after every call, a panic crashes
+the process, as in every earlier version. You do not need to change a line.
+
+```go
+router.HandlerFunc("orders-group/orders/.*", func(ctx context.Context, ev *ziggurat.Event) {
+	if err := saveToRedis(ctx, ev); err != nil {
+		log.Error("save failed", err) // the message is considered done, its offset is stored
+	}
+})
+```
+
+**2. Switch to `HandlerFuncErr`, no panic handling, auto commit.** Return the error. It panics, the process crashes and the message
+is redelivered after the restart (at-least-once). Every partition of the pod pauses while it restarts.
+
+```go
+router.HandlerFuncErr("orders-group/orders/.*", func(ctx context.Context, ev *ziggurat.Event) error {
+	return saveToRedis(ctx, ev) // nil: done. error: panic(*ziggurat.HandlerError), crash
+})
+z := ziggurat.Ziggurat{Logger: log} // PanicHandler is nil
+```
+
+**3. `HandlerFuncErr`, no panic handling, manual commit.** Same handler. Turn on `ManualCommit` and the error holds the partition instead of
+crashing. Every error is held and retried until it succeeds.
+
+```go
+router.HandlerFuncErr("orders-group/orders/.*", func(ctx context.Context, ev *ziggurat.Event) error {
+	return saveToRedis(ctx, ev) // nil: committed. error: this partition is held, message delivered again
+})
+cg := kafka.ConsumerGroup{GroupConfig: kafka.ConsumerConfig{ /* ... */ ManualCommit: true, NackBackoffMS: 2000}}
+z := ziggurat.Ziggurat{Logger: log} // PanicHandler is nil
+```
+
+**4. `HandlerFuncErr`, panic handling, auto commit.** The panic handler decides per error: skip the ones that are bad messages, crash on the rest.
+
+```go
+router.HandlerFuncErr("orders-group/orders/.*", func(ctx context.Context, ev *ziggurat.Event) error {
+	return saveToRedis(ctx, ev)
+})
+z := ziggurat.Ziggurat{
+	Logger: log,
+	PanicHandler: ziggurat.RecoverIf(func(r any) bool {
+		err, _ := r.(error) // *HandlerError is an error
+		var se *json.SyntaxError
+		return errors.As(err, &se) // a malformed payload: skip. Anything else: the process crashes
+	}, ziggurat.LogAndSkipPanics(log)),
+}
+```
+
+**5. `HandlerFuncErr`, panic handling, manual commit.** Best of both: errors that you say are permanent are skipped, every other error holds
+the partition and is retried. Nothing crashes.
+
+```go
+router.HandlerFuncErr("orders-group/orders/.*", func(ctx context.Context, ev *ziggurat.Event) error {
+	return saveToRedis(ctx, ev)
+})
+cg := kafka.ConsumerGroup{GroupConfig: kafka.ConsumerConfig{ /* ... */ ManualCommit: true, NackBackoffMS: 2000}}
+z := ziggurat.Ziggurat{
+	Logger: log,
+	PanicHandler: ziggurat.RecoverIf(func(r any) bool {
+		err, _ := r.(error)
+		var se *json.SyntaxError
+		return errors.As(err, &se) // malformed payload: skipped and committed
+		// a Redis outage does not match: the partition is held and the message delivered again
+	}, ziggurat.LogAndSkipPanics(log)),
+}
+```
+
+Notes for manual commit:
+
+- A `PanicHandler` that re-panics (as `RecoverIf` does for no match) means "hold" here, not "crash". Real panics (a nil pointer in your code)
+  still reach the `PanicHandler` as before, and crash if it re-panics.
+- A held partition makes no progress until its message succeeds, so a message that never succeeds blocks it. Skip permanent errors
+  (case 5) or hand failures to RabbitMQ (below).
+- `PublishHandlerMetrics` records a held message as `outcome="success"`, because the handler returned normally. Use
+  `ziggurat_go_kafka_nacks_total` to see holds.
+
+#### Pair it with RabbitMQ retry (recommended)
+
+Hand failed messages to the RabbitMQ retry queues (see [Retries using RabbitMQ](#retries-using-rabbitmq)) and return an error
+only when that hand-off itself fails, so the partition is held only while RabbitMQ is down:
+
+```go
+router.HandlerFuncErr("orders-group/orders/.*", func(ctx context.Context, ev *ziggurat.Event) error {
+	err := process(ctx, ev)
+	if err == nil {
+		return nil // committed
+	}
+	if perr := ar.Retry(ctx, ev, "orders"); perr != nil {
+		return perr // RabbitMQ is unreachable: hold the partition, deliver again
+	}
+	return nil // RabbitMQ has it: commit and move on. It is retried there, then dead-lettered
+})
+zig.Run(ctx, router, cg, ar) // ar also consumes the retry queue and calls the same handler
+```
+
+Use `rabbitmq.WithPublisherConfirms(0)` here: without confirms a nil error from `Retry` does not prove that RabbitMQ has the message,
+and the offset would then be committed for a message that exists nowhere else.
+
+Trade-offs:
+
+- **A held partition stops.** Lag grows on it until the message succeeds. Alert on `ziggurat_go_kafka_nacks_total` and on lag.
+- **Ordering is lost for messages sent to RabbitMQ.** They are processed after later messages of the same key.
+- **At-least-once.** A message can be delivered again after a hold, a rebalance or a crash. Make the handler idempotent.
+- **The commit is not per message.** Stored offsets are flushed by the auto-commit timer (`AutoCommitInterval`) as before.
+- **If the rewind fails** the worker stops with an error, so the process restarts and reads from the last committed offset.
+  A partition revoked at that moment is not an error: the next owner reads the message again.
+- The backoff is fixed, not exponential. Redelivery comes about 1s after it.
+
+A longer guide is in `.local-notes/manual-commit.md`.
 
 ## Features
 
@@ -576,6 +718,8 @@ type ConsumerConfig struct {
     AutoOffsetReset       string // earliest or latest
     PartitionAssignment   string // empty (default) = librdkafka's eager range,roundrobin. kafka.CooperativeStickyAssignment opts in, see below
     MaxPollIntervalMS     int    // Kafka Failure detection interval in milliseconds
+    ManualCommit          bool   // commit an offset only when the handler succeeds, see "Manual commit" above
+    NackBackoffMS         int    // pause of a nacked partition in milliseconds. 0 = 1000. Only with ManualCommit
 
     // SASL authentication (e.g. for a cluster enforcing ACLs) - see "SASL/SCRAM
     // authentication" below

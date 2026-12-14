@@ -3,9 +3,11 @@ package ziggurat
 import (
 	"context"
 	"fmt"
+
+	"github.com/gojekfarm/ziggurat/v2/internal/nack"
 )
 
-// HandlerError is the value panicked by PanicOnError when a handler returns an error.
+// HandlerError is the value panicked by HandlerFuncErr when a handler returns an error.
 // It carries the event, so a PanicHandler (or RecoverIf) can see which message failed.
 // Use errors.Is / errors.As on it to reach the original error.
 type HandlerError struct {
@@ -19,20 +21,41 @@ func (e *HandlerError) Error() string {
 
 func (e *HandlerError) Unwrap() error { return e.Err }
 
-// PanicOnError adapts a function that returns an error into a Handler.
-// A non-nil error becomes panic(*HandlerError). There is no retry and no backoff.
+// HandlerFuncErr adapts a function that returns an error into a Handler. A nil error means
+// the message is done. What a non-nil error does depends on the consumer and on the
+// PanicHandler (Ziggurat.PanicHandler or Recover):
 //
-// With no Ziggurat.PanicHandler the process crashes, the offset is not stored and the
-// message is redelivered after restart (at-least-once). A PanicHandler or Recover
-// middleware sees the same panic, so it can still absorb it. Absorbing it stores the
-// offset, so the message is skipped.
-func PanicOnError(fn func(ctx context.Context, event *Event) error) Handler {
+//	auto commit (default), no PanicHandler:  panic(*HandlerError), the process crashes and
+//	                                         the message is redelivered after the restart.
+//	auto commit, PanicHandler:               the PanicHandler gets the panic. Returning skips the
+//	                                         message, calling panic(r) crashes.
+//	ConsumerConfig.ManualCommit, no PanicHandler:
+//	                                         the offset is not committed. The partition is held,
+//	                                         rewound to the message and the message is delivered
+//	                                         again after ConsumerConfig.NackBackoffMS. Other
+//	                                         partitions keep running.
+//	ManualCommit, PanicHandler:              the PanicHandler gets the panic first. Returning skips
+//	                                         the message, calling panic(r) holds the partition as
+//	                                         above instead of crashing.
+//
+// A consumer that cannot hold a message (RabbitMQ) always takes the panic path.
+// There is no backoff or retry limit on the panic path. Hold the partition only for
+// failures that can recover, or the partition stays blocked, see ConsumerConfig.ManualCommit.
+func HandlerFuncErr(fn func(ctx context.Context, event *Event) error) Handler {
 	if fn == nil {
-		panic("ziggurat: PanicOnError needs a non-nil func")
+		panic("ziggurat: HandlerFuncErr needs a non-nil func")
 	}
 	return HandlerFunc(func(ctx context.Context, event *Event) {
-		if err := fn(ctx, event); err != nil {
-			panic(&HandlerError{Err: err, Event: event})
+		err := fn(ctx, event)
+		if err == nil {
+			return
 		}
+		// Manual commit and nothing to ask: hold the partition. With a PanicHandler the
+		// panic goes to it first, see Recover.
+		if sig := nack.From(ctx); sig != nil && !nack.Recovered(ctx) {
+			sig.Set(err)
+			return
+		}
+		panic(&HandlerError{Err: err, Event: event})
 	})
 }
